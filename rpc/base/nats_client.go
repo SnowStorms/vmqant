@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
-	"time"
 
 	"github.com/huyangv/vmqant/log"
 	"github.com/huyangv/vmqant/module"
@@ -38,6 +37,8 @@ type NatsClient struct {
 	subs              *nats.Subscription
 	isClose           bool
 	session           module.ServerSession
+	msgChan           chan *nats.Msg // 消息通道，用于异步处理
+	workerCount       int            // 工作池大小
 }
 
 func NewNatsClient(app module.App, session module.ServerSession) (client *NatsClient, err error) {
@@ -48,6 +49,8 @@ func NewNatsClient(app module.App, session module.ServerSession) (client *NatsCl
 	client.callbackqueueName = nats.NewInbox()
 	client.done = make(chan error)
 	client.isClose = false
+	client.msgChan = make(chan *nats.Msg, 100) // 缓冲 channel，避免阻塞
+	client.workerCount = 10                    // 默认10个工作协程
 	go client.on_request_handle()
 	return client, nil
 }
@@ -70,6 +73,9 @@ func (c *NatsClient) Done() (err error) {
 	//close(c.send_chan)
 	//c.send_done<-nil
 
+	// 设置关闭标志
+	c.isClose = true
+
 	//清理 callinfos 列表
 	for key, clinetCallInfo := range c.callinfos.Items() {
 		if clinetCallInfo != nil {
@@ -81,7 +87,6 @@ func (c *NatsClient) Done() (err error) {
 	}
 	c.callinfos = nil
 	c.done <- nil
-	c.isClose = true
 	return
 }
 
@@ -124,7 +129,7 @@ func (c *NatsClient) CallNR(callInfo *mqrpc.CallInfo) error {
 
 /*
 *
-接收应答信息
+接收应答信息 - 优化为并行处理
 */
 func (c *NatsClient) on_request_handle() (err error) {
 	defer func() {
@@ -144,64 +149,87 @@ func (c *NatsClient) on_request_handle() (err error) {
 			fmt.Println(errstr)
 		}
 	}()
-	c.subs, err = c.app.Transport().SubscribeSync(c.callbackqueueName)
+
+	// 使用异步订阅，消息通过 channel 传递
+	c.subs, err = c.app.Transport().Subscribe(c.callbackqueueName, func(msg *nats.Msg) {
+		select {
+		case c.msgChan <- msg:
+			// 消息已放入 channel
+		default:
+			// channel 满了，记录警告但不阻塞订阅
+			log.Warning("NatsClient message channel full, dropping message")
+		}
+	})
 	if err != nil {
 		return err
 	}
 
+	// 关闭处理
 	go func() {
 		<-c.done
-		c.subs.Unsubscribe()
+		if c.subs != nil {
+			c.subs.Unsubscribe()
+		}
+		close(c.msgChan)
 	}()
 
-	for !c.isClose {
-		m, err := c.subs.NextMsg(time.Minute)
-		if err != nil && err == nats.ErrTimeout {
-			//fmt.Println(err.Error())
-			//log.Warning("NatsServer error with '%v'",err)
-			if !c.subs.IsValid() {
-				//订阅已关闭，需要重新订阅
-				c.subs, err = c.app.Transport().SubscribeSync(c.callbackqueueName)
-				if err != nil {
-					log.Error("NatsClient SubscribeSync[1] error with '%v'", err)
-					continue
+	// 工作池：多个 goroutine 并行处理消息
+	var wg sync.WaitGroup
+	for i := 0; i < c.workerCount; i++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for msg := range c.msgChan {
+				if c.isClose {
+					return
 				}
+				c.processMessage(msg)
 			}
-			continue
-		} else if err != nil {
-			//fmt.Println(fmt.Sprintf("%v rpcclient error: %v", time.Now().String(), err.Error()))
-			if err.Error() != "nats: invalid subscription" {
-				log.Error("NatsClient error with '%v'", err)
-			}
-			if !c.subs.IsValid() {
-				//订阅已关闭，需要重新订阅
-				c.subs, err = c.app.Transport().SubscribeSync(c.callbackqueueName)
-				if err != nil {
-					log.Error("NatsClient SubscribeSync[2] error with '%v'", err)
-					continue
-				}
-			}
-			continue
-		}
-
-		resultInfo, err := c.UnmarshalResult(m.Data)
-		if err != nil {
-			log.Error("Unmarshal faild", err)
-		} else {
-			correlation_id := resultInfo.Cid
-			clinetCallInfo := c.callinfos.Get(correlation_id)
-			//删除
-			c.callinfos.Delete(correlation_id)
-			if clinetCallInfo != nil {
-				c.PushResultToChan(clinetCallInfo.(ClinetCallInfo), resultInfo)
-			} else {
-				//可能客户端已超时了，但服务端处理完还给回调了
-				log.Warning("rpc callback no found : [%s]", correlation_id)
-			}
-		}
+		}(i)
 	}
 
+	// 等待所有 worker 完成
+	wg.Wait()
 	return nil
+}
+
+/*
+*
+处理单条消息 - 提取消息处理逻辑，支持并行处理
+*/
+func (c *NatsClient) processMessage(msg *nats.Msg) {
+	defer func() {
+		if r := recover(); r != nil {
+			var rn = ""
+			switch r.(type) {
+			case string:
+				rn = r.(string)
+			case error:
+				rn = r.(error).Error()
+			}
+			buf := make([]byte, 1024)
+			l := runtime.Stack(buf, false)
+			errstr := string(buf[:l])
+			log.Error("processMessage panic: %s\n ----Stack----\n%s", rn, errstr)
+		}
+	}()
+
+	resultInfo, err := c.UnmarshalResult(msg.Data)
+	if err != nil {
+		log.Error("Unmarshal failed: %v", err)
+		return
+	}
+
+	correlation_id := resultInfo.Cid
+	clinetCallInfo := c.callinfos.Get(correlation_id)
+	//删除
+	c.callinfos.Delete(correlation_id)
+	if clinetCallInfo != nil {
+		c.PushResultToChan(clinetCallInfo.(ClinetCallInfo), resultInfo)
+	} else {
+		//可能客户端已超时了，但服务端处理完还给回调了
+		log.Warning("rpc callback no found : [%s]", correlation_id)
+	}
 }
 
 func (c *NatsClient) PushResultToChan(callInfo ClinetCallInfo, resultInfo *rpcpb.ResultInfo) {
@@ -247,11 +275,8 @@ func (c *NatsClient) Unmarshal(data []byte) (*rpcpb.RPCInfo, error) {
 	err := proto.Unmarshal(data, &rpcInfo)
 	if err != nil {
 		return nil, err
-	} else {
-		return &rpcInfo, err
 	}
-
-	panic("bug")
+	return &rpcInfo, err
 }
 
 // goroutine safe
